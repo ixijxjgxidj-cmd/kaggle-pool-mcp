@@ -1,0 +1,9 @@
+# Copy to .dev.vars; use independent random values (never commit .dev.vars).
+MCP_API_KEY=replace-with-random-32-byte-key
+ADMIN_TOKEN=replace-with-different-random-32-byte-key
+VAULT_MASTER_KEY=replace-with-random-32-byte-master-key
+# Set for registered Kaggle OAuth application; endpoints may be customized.
+KAGGLE_OAUTH_CLIENT_ID=
+KAGGLE_OAUTH_CLIENT_SECRET=
+KAGGLE_OAUTH_AUTHORIZE_URL=https://www.kaggle.com/oauth/authorize
+KAGGLE_OAUTH_TOKEN_URL=https://www.kaggle.com/oauth/token

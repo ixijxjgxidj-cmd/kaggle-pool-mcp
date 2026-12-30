@@ -1,0 +1,12 @@
+{
+  "name": "kaggle-pool-mcp", "version": "1.0.0", "private": true, "type": "module", "license": "MIT",
+  "description": "Dual-mode Kaggle runtime pool, encrypted Drive Hub, REST/MCP API and dashboard",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:demo": "wrangler dev --var KAGGLE_PROVIDER:mock --var ENABLE_DEMO_SEED:true --port 8788",
+    "deploy": "wrangler deploy", "typecheck": "tsc --noEmit", "test": "vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply kaggle-pool-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply kaggle-pool-db --remote"
+  },
+  "devDependencies": { "@cloudflare/workers-types": "^5.20261123.1", "miniflare": "^4.20250401.0", "typescript": "~5.8.3", "vitest": "^3.1.1", "wrangler": "^4.122.0" }
+}

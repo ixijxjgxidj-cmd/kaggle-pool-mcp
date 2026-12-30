@@ -1,0 +1,387 @@
+diff --git a/skills/SKILL.md b/skills/SKILL.md
+index dcdd943..13c1b16 100644
+--- a/skills/SKILL.md
++++ b/skills/SKILL.md
+@@ -66,7 +66,13 @@ kaggle
+ ├── config {view, set, unset}
+ ├── auth {login, print-access-token, revoke}
+ ├── quota
+-└── search
++├── search
++└── pool | p
++    ├── config {set, show}, status, reconcile
++    ├── claim, exec, run, files, heartbeat, attach, release
++    ├── batch {submit, status, logs, outputs}
++    ├── drives {list, transfer, import}
++    └── accounts {list, import, oauth-login, clear-cooldown}, adopt, force-terminate
+ ```
+ 
+ Note: the CLI accepts aliases such as `kernels get` for `kernels pull` and
+@@ -91,6 +97,7 @@ Read only the reference needed for the user's task:
+ - [Authentication](references/auth.md) - OAuth login, access token printing, revocation, token/key sources.
+ - [Quota](references/quota.md) - weekly GPU/TPU accelerator quota.
+ - [Search](references/search.md) - unified cross-content search over competitions, datasets, notebooks, models, users, discussions, and benchmarks.
++- [Pool](references/pool.md) - multi-account Kaggle GPU/TPU compute pool (`kaggle-pool-mcp`), Interactive Direct & Batch Commit execution, and Rclone Drive Hub.
+ 
+ ## Operating Guidance
+ 
+diff --git a/src/kaggle/api/kaggle_api_extended.py b/src/kaggle/api/kaggle_api_extended.py
+index a00c92f..d1f1a1a 100644
+--- a/src/kaggle/api/kaggle_api_extended.py
++++ b/src/kaggle/api/kaggle_api_extended.py
+@@ -1295,7 +1295,7 @@ class KaggleApi:
+     valid_model_sort_bys = ["hotness", "downloadCount", "voteCount", "notebookCount", "createTime"]
+ 
+     # Command prefixes that are valid without authentication.
+-    command_prefixes_allowing_anonymous_access = ("datasets download", "datasets files", "auth login")
++    command_prefixes_allowing_anonymous_access = ("datasets download", "datasets files", "auth login", "pool", "p ")
+ 
+     # Attributes
+     competition_fields = ["ref", "deadline", "category", "reward", "teamCount", "userHasEntered", "userRank"]
+@@ -1836,9 +1836,13 @@ class KaggleApi:
+ 
+     def _command_allows_logged_out(self, api_command: str) -> bool:
+         # Some API commands do not required authentication.
+-        return self._is_help_or_version_command(api_command) or (
+-            len(sys.argv) > 2 and api_command.startswith(self.command_prefixes_allowing_anonymous_access)
+-        )
++        if self._is_help_or_version_command(api_command):
++            return True
++        if len(sys.argv) > 2 and api_command.startswith(self.command_prefixes_allowing_anonymous_access):
++            return True
++        # Allow `kaggle [-W|--no-warn|--debug] pool ...` (or alias `p`) without local Kaggle creds.
++        tokens = [tok for tok in api_command.split() if tok not in ("-W", "--no-warn", "--debug")]
++        return bool(tokens and tokens[0] in ("pool", "p"))
+ 
+     def _is_help_or_version_command(self, api_command: str) -> bool:
+         """Determines if the string command passed in is for a help or version command.
+diff --git a/src/kaggle/cli.py b/src/kaggle/cli.py
+index eff03c4..3003dc1 100644
+--- a/src/kaggle/cli.py
++++ b/src/kaggle/cli.py
+@@ -27,6 +27,7 @@ import kaggle
+ from kaggle import KaggleApi
+ from kaggle import api
+ from kaggle.api.kaggle_api_extended import ISSUE_TRACKER_URL, format_http_error, print_auth_help, OutputFormat
++from kaggle import pool_client
+ 
+ # from rest import ApiException
+ ApiException = IOError
+@@ -123,6 +124,7 @@ def main() -> None:
+     parse_auth(subparsers)
+     parse_quota(subparsers)
+     parse_search(subparsers)
++    parse_pool(subparsers)
+     args = parser.parse_args()
+     command_args = {}
+     command_args.update(vars(args))
+@@ -132,7 +134,8 @@ def main() -> None:
+         KaggleApi.already_printed_version_warning = True
+     del command_args["disable_version_warning"]
+     debug = command_args.pop("debug")
+-    if not api._authenticated:
++    skip_kaggle_auth = command_args.pop("_skip_kaggle_auth", False)
++    if not skip_kaggle_auth and not api._authenticated:
+         api.authenticate()
+ 
+     error = False
+@@ -2534,6 +2537,250 @@ def parse_search(subparsers) -> None:
+     parser_search.set_defaults(func=api.search_cli)
+ 
+ 
++def _get_shared_pool_parser(*, include_agent: bool = False) -> argparse.ArgumentParser:
++    shared = argparse.ArgumentParser(add_help=False)
++    shared.add_argument("--url", dest="pool_url", required=False, help="kaggle-pool-mcp base URL (or KAGGLE_POOL_URL)")
++    shared.add_argument("--token", dest="pool_token", required=False, help="Bearer MCP_API_KEY or ADMIN_TOKEN")
++    shared.add_argument("--json", dest="json_output", action="store_true", help="Emit raw JSON response")
++    if include_agent:
++        shared.add_argument(
++            "--agent",
++            dest="agent",
++            required=False,
++            help="Owner agent identity for Ownership Guard (default: saved config or 'kaggle-cli')",
++        )
++    return shared
++
++
++def parse_pool(subparsers) -> None:
++    parser_pool = subparsers.add_parser(
++        "pool",
++        formatter_class=argparse.RawTextHelpFormatter,
++        help=Help.group_pool,
++        aliases=["p"],
++    )
++    subparsers_pool = parser_pool.add_subparsers(title="commands", dest="command")
++    subparsers_pool.required = True
++    subparsers_pool.choices = Help.pool_choices
++
++    shared_base = _get_shared_pool_parser(include_agent=False)
++    shared_agent = _get_shared_pool_parser(include_agent=True)
++
++    # pool config {set, show}
++    p_cfg = subparsers_pool.add_parser("config", formatter_class=argparse.RawTextHelpFormatter, help="Configure kaggle-pool-mcp endpoint and tokens")
++    sp_cfg = p_cfg.add_subparsers(title="commands", dest="command")
++    sp_cfg.required = True
++    sp_cfg.choices = ["set", "show"]
++
++    p_cfg_set = sp_cfg.add_parser("set", formatter_class=argparse.RawTextHelpFormatter, help="Save pool URL, agent, or tokens to ~/.kaggle/pool.json (0600)")
++    p_cfg_set.add_argument("--url", dest="pool_url", required=False, help="kaggle-pool-mcp base URL")
++    p_cfg_set.add_argument("--token", dest="pool_token", required=False, help="MCP_API_KEY")
++    p_cfg_set.add_argument("--admin-token", dest="admin_token", required=False, help="ADMIN_TOKEN")
++    p_cfg_set.add_argument("--agent", dest="agent", required=False, help="Default owner agent name")
++    p_cfg_set.add_argument("--json", dest="json_output", action="store_true", help="Emit JSON output")
++    p_cfg_set.set_defaults(func=pool_client.pool_config_set_cli, _skip_kaggle_auth=True)
++
++    p_cfg_show = sp_cfg.add_parser("show", formatter_class=argparse.RawTextHelpFormatter, help="Show active pool CLI config (redacts all tokens)")
++    p_cfg_show.add_argument("--json", dest="json_output", action="store_true", help="Emit JSON output")
++    p_cfg_show.set_defaults(func=pool_client.pool_config_show_cli, _skip_kaggle_auth=True)
++
++    # pool status
++    p_status = subparsers_pool.add_parser("status", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="Show multi-account Kaggle pool quotas, slots, and instances")
++    p_status.add_argument("--events", dest="include_events", action="store_true", help="Include recent dispatch events")
++    p_status.set_defaults(func=pool_client.pool_status_cli, _skip_kaggle_auth=True)
++
++    # pool reconcile
++    p_rec = subparsers_pool.add_parser("reconcile", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="Reconcile pool ledger against Kaggle backend")
++    p_rec.add_argument("--account-id", dest="account_id", required=False, help="Reconcile only a single account_id")
++    p_rec.add_argument("--refresh-quota", dest="refresh_quota", action="store_true", help="Also refresh weekly GPU/TPU quota from Kaggle")
++    p_rec.set_defaults(func=pool_client.pool_reconcile_cli, _skip_kaggle_auth=True)
++
++    # pool claim (Interactive Direct)
++    p_claim = subparsers_pool.add_parser("claim", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Claim an interactive Kaggle GPU/TPU/CPU instance (Direct mode)")
++    p_claim.add_argument("-t", "--title", dest="task_title", required=True, help="Task title")
++    p_claim.add_argument("--hw", "--hardware", dest="hardware_type", default="t4x2", help="Hardware: cpu, t4x2, tpu_v5e8, tpu_v6e8, l4, l4x1, a100, h100, rtx_pro_6000")
++    p_claim.add_argument("--thread-id", dest="thread_id", required=False, help="Optional thread/session ID")
++    p_claim.add_argument("--session-name", dest="session_name", required=False, help="Optional custom session name")
++    p_claim.add_argument("--no-internet", dest="no_internet", action="store_true", help="Disable container internet access")
++    p_claim.add_argument("-d", "--dataset", dest="datasets", action="append", required=False, help="Attach dataset (owner/slug; repeatable)")
++    p_claim.add_argument("-c", "--competition", dest="competitions", action="append", required=False, help="Attach competition slug (repeatable)")
++    p_claim.add_argument("-m", "--model", dest="models", action="append", required=False, help="Attach model source (repeatable)")
++    p_claim.add_argument("--notebook", dest="notebook_slug", required=False, help="Optional notebook slug override")
++    p_claim.add_argument("--wait", dest="wait_ready_seconds", type=int, required=False, help="Seconds to wait for LRO provisioning")
++    p_claim.set_defaults(func=pool_client.pool_claim_cli, _skip_kaggle_auth=True)
++
++    # pool exec
++    p_exec = subparsers_pool.add_parser("exec", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Execute Python (persistent Kernel) or Bash on a claimed instance")
++    p_exec.add_argument("instance_id", help="Claimed instance_id")
++    p_exec.add_argument("-c", "--code", dest="code", required=False, help="Inline code string")
++    p_exec.add_argument("-f", "--file", dest="file_path", required=False, help="Local script file to execute")
++    p_exec.add_argument("--stdin", dest="use_stdin", action="store_true", help="Read code from stdin")
++    p_exec.add_argument("--lang", dest="language", choices=["python", "bash"], default="python", help="Execution language (default: python)")
++    p_exec.add_argument("--timeout", dest="timeout_seconds", type=int, default=60, help="Execution timeout seconds (max 180)")
++    p_exec.set_defaults(func=pool_client.pool_exec_cli, _skip_kaggle_auth=True)
++
++    # pool run (one-shot interactive)
++    p_run = subparsers_pool.add_parser("run", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="One-shot interactive job: claim -> exec script -> auto-release")
++    p_run.add_argument("file_path", help="Local Python or Bash script to run")
++    p_run.add_argument("--hw", "--hardware", dest="hardware_type", default="t4x2", help="Hardware type (default: t4x2)")
++    p_run.add_argument("-t", "--title", dest="task_title", required=False, help="Task title")
++    p_run.add_argument("--lang", dest="language", choices=["python", "bash"], required=False, help="Override language (auto-detected from extension)")
++    p_run.add_argument("--timeout", dest="timeout_seconds", type=int, default=180, help="Execution timeout seconds (max 180)")
++    p_run.add_argument("--keep", dest="keep", action="store_true", help="Keep instance running after script finishes")
++    p_run.add_argument("--no-internet", dest="no_internet", action="store_true", help="Disable container internet access")
++    p_run.set_defaults(func=pool_client.pool_run_cli, _skip_kaggle_auth=True)
++
++    # pool files
++    p_files = subparsers_pool.add_parser("files", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="List, read, or write files inside an interactive Kaggle VM")
++    p_files.add_argument("instance_id", help="Claimed instance_id")
++    p_files.add_argument("action", choices=["list", "read", "write"], help="File operation")
++    p_files.add_argument("remote_path", nargs="?", default=None, help="Remote path (default /kaggle/working for list)")
++    p_files.add_argument("--local", dest="local_file", required=False, help="Local file path (source for write, destination for read)")
++    p_files.add_argument("--content", dest="content", required=False, help="Inline content for write")
++    p_files.add_argument("--encoding", dest="encoding", choices=["utf8", "base64"], default="utf8", help="Encoding for write")
++    p_files.set_defaults(func=pool_client.pool_files_cli, _skip_kaggle_auth=True)
++
++    # pool heartbeat
++    p_hb = subparsers_pool.add_parser("heartbeat", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Report heartbeat and progress to keep instance warm")
++    p_hb.add_argument("instance_id", help="Claimed instance_id")
++    p_hb.add_argument("--progress", dest="task_progress", required=False, help="Progress summary")
++    p_hb.set_defaults(func=pool_client.pool_heartbeat_cli, _skip_kaggle_auth=True)
++
++    # pool attach
++    p_attach = subparsers_pool.add_parser("attach", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Attach an external Kaggle Interactive Notebook via Jupyter Proxy URL")
++    p_attach.add_argument("jupyter_url", help="Kaggle Jupyter Proxy HTTPS URL (encrypted in Vault on server)")
++    p_attach.add_argument("-t", "--title", dest="task_title", required=True, help="Task title")
++    p_attach.add_argument("--hw", "--hardware", dest="hardware_type", default="t4x2", help="Hardware label")
++    p_attach.add_argument("--session-id", dest="kernel_session_id", type=int, required=False, help="Optional Kaggle kernelSessionId")
++    p_attach.add_argument("--account-id", dest="account_id", required=False, help="Optional pool account_id to associate")
++    p_attach.add_argument("--thread-id", dest="thread_id", required=False, help="Optional thread ID")
++    p_attach.set_defaults(func=pool_client.pool_attach_cli, _skip_kaggle_auth=True)
++
++    # pool release
++    p_rel = subparsers_pool.add_parser("release", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Release instance with read-back verification and automatic quota sync")
++    p_rel.add_argument("instance_id", help="Claimed instance_id")
++    p_rel.add_argument("--note", dest="note", required=False, help="Completion note or artifact location")
++    p_rel.add_argument("--cancel-remote", dest="cancel_remote", action="store_true", help="For attached sessions: also cancel remote session if kernel_session_id is known")
++    p_rel.set_defaults(func=pool_client.pool_release_cli, _skip_kaggle_auth=True)
++
++    # pool batch {submit, status, logs, outputs}
++    p_batch = subparsers_pool.add_parser("batch", formatter_class=argparse.RawTextHelpFormatter, help="Batch Commit mode (12h unattended, offline competition GPUs, SSE logs)")
++    sp_batch = p_batch.add_subparsers(title="commands", dest="command")
++    sp_batch.required = True
++    sp_batch.choices = ["submit", "status", "logs", "outputs"]
++
++    p_b_sub = sp_batch.add_parser("submit", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Submit a Python script or .ipynb notebook as a Batch Commit run")
++    p_b_sub.add_argument("-f", "--file", dest="file_path", required=True, help="Local .py script or .ipynb notebook")
++    p_b_sub.add_argument("-t", "--title", dest="task_title", required=True, help="Batch job title")
++    p_b_sub.add_argument("--hw", "--hardware", dest="hardware_type", default="t4x2", help="Hardware type (cpu, t4x2, tpu_v5e8, tpu_v6e8, l4, l4x1, a100, h100, rtx_pro_6000)")
++    p_b_sub.add_argument("--kernel-type", dest="kernel_type", choices=["script", "notebook"], required=False, help="Override kernel type")
++    p_b_sub.add_argument("--no-internet", dest="no_internet", action="store_true", help="Run air-gapped without internet (for competition GPUs)")
++    p_b_sub.add_argument("--timeout", dest="timeout_seconds", type=int, required=False, help="Max runtime seconds (up to 43200)")
++    p_b_sub.add_argument("-d", "--dataset", dest="datasets", action="append", required=False, help="Attach dataset (owner/slug; repeatable)")
++    p_b_sub.add_argument("-c", "--competition", dest="competitions", action="append", required=False, help="Attach competition slug (repeatable)")
++    p_b_sub.add_argument("-m", "--model", dest="models", action="append", required=False, help="Attach model variation (repeatable)")
++    p_b_sub.add_argument("-k", "--kernel-source", dest="kernels", action="append", required=False, help="Attach kernel output source (repeatable)")
++    p_b_sub.add_argument("--notebook", dest="notebook_slug", required=False, help="Optional notebook slug override")
++    p_b_sub.add_argument("--thread-id", dest="thread_id", required=False, help="Optional thread ID")
++    p_b_sub.set_defaults(func=pool_client.pool_batch_submit_cli, _skip_kaggle_auth=True)
++
++    p_b_st = sp_batch.add_parser("status", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Refresh and show status of a Batch Commit job")
++    p_b_st.add_argument("instance_id", help="Batch instance_id")
++    p_b_st.set_defaults(func=pool_client.pool_batch_status_cli, _skip_kaggle_auth=True)
++
++    p_b_logs = sp_batch.add_parser("logs", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Fetch live SSE or saved logs of a Batch Commit job")
++    p_b_logs.add_argument("instance_id", help="Batch instance_id")
++    p_b_logs.add_argument("--tail", dest="tail", type=int, default=200, help="Number of tail log lines (default: 200)")
++    p_b_logs.set_defaults(func=pool_client.pool_batch_logs_cli, _skip_kaggle_auth=True)
++
++    p_b_out = sp_batch.add_parser("outputs", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="List or download output files from a Batch Commit job")
++    p_b_out.add_argument("instance_id", help="Batch instance_id")
++    p_b_out.add_argument("-o", "--download-dir", dest="download_dir", required=False, help="Download output files into this local folder")
++    p_b_out.add_argument("--page-size", dest="page_size", type=int, default=50, help="Page size")
++    p_b_out.add_argument("--page-token", dest="page_token", required=False, help="Page token")
++    p_b_out.set_defaults(func=pool_client.pool_batch_outputs_cli, _skip_kaggle_auth=True)
++
++    # pool drives {list, transfer, import}
++    p_drv = subparsers_pool.add_parser("drives", formatter_class=argparse.RawTextHelpFormatter, help="Rclone Drive Hub (RO/RW guard, single-use grant, zero-secret transfer)")
++    sp_drv = p_drv.add_subparsers(title="commands", dest="command")
++    sp_drv.required = True
++    sp_drv.choices = ["list", "transfer", "import"]
++
++    p_d_list = sp_drv.add_parser("list", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="List registered Rclone cloud drives")
++    p_d_list.add_argument("--mode", dest="access_mode", choices=["ro", "rw"], required=False, help="Filter by access mode")
++    p_d_list.add_argument("--purpose", dest="purpose", choices=["archive", "transit", "dataset", "general"], required=False, help="Filter by purpose")
++    p_d_list.set_defaults(func=pool_client.pool_drives_list_cli, _skip_kaggle_auth=True)
++
++    p_d_xfer = sp_drv.add_parser("transfer", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_agent], help="Request single-use grant and execute Rclone transfer inside Kaggle VM")
++    p_d_xfer.add_argument("instance_id", help="Claimed interactive instance_id")
++    p_d_xfer.add_argument("--op", dest="operation", required=True, choices=["read", "write", "backup_archive", "transit_upload", "transit_download"], help="Rclone operation (FUSE mount is blocked on Kaggle)")
++    p_d_xfer.add_argument("--drive", dest="drive_name", required=False, help="Target drive name (omit to auto-pick by --purpose)")
++    p_d_xfer.add_argument("--purpose", dest="purpose", choices=["archive", "transit", "dataset", "general"], required=False, help="Auto-select highest priority drive for purpose")
++    p_d_xfer.add_argument("--subpath", dest="target_subpath", required=False, help="Remote subpath (no . or ..)")
++    p_d_xfer.add_argument("--local-path", dest="local_path", required=False, help="Kaggle VM path (default /kaggle/working/artifacts)")
++    p_d_xfer.add_argument("--note", dest="purpose_note", required=False, help="Audit log note")
++    p_d_xfer.set_defaults(func=pool_client.pool_drives_transfer_cli, _skip_kaggle_auth=True)
++
++    p_d_imp = sp_drv.add_parser("import", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Encrypt and import rclone.conf sections into Vault")
++    p_d_imp.add_argument("-f", "--file", dest="file_path", required=True, help="Path to local rclone.conf")
++    p_d_imp.add_argument("--section", dest="section", required=False, help="Import only a single [section]")
++    p_d_imp.add_argument("--mode", dest="access_mode", choices=["ro", "rw"], default="ro", help="Access mode (default: ro)")
++    p_d_imp.add_argument("--purpose", dest="purpose", choices=["archive", "transit", "dataset", "general"], default="general", help="Drive purpose")
++    p_d_imp.add_argument("--base-path", dest="base_path", required=False, help="Remote base path prefix")
++    p_d_imp.add_argument("--notes", dest="notes", default="", help="Admin guidance notes")
++    p_d_imp.add_argument("--priority", dest="priority", type=int, default=100, help="Selection priority (lower is higher)")
++    p_d_imp.set_defaults(func=pool_client.pool_drives_import_cli, _skip_kaggle_auth=True)
++
++    # pool accounts {list, import, oauth-login, clear-cooldown}
++    p_acc = subparsers_pool.add_parser("accounts", formatter_class=argparse.RawTextHelpFormatter, help="Manage multi-account Kaggle credentials in Vault")
++    sp_acc = p_acc.add_subparsers(title="commands", dest="command")
++    sp_acc.required = True
++    sp_acc.choices = ["list", "import", "oauth-login", "clear-cooldown"]
++
++    p_a_list = sp_acc.add_parser("list", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="List accounts and weekly GPU/TPU remaining hours")
++    p_a_list.set_defaults(func=pool_client.pool_accounts_list_cli, _skip_kaggle_auth=True)
++
++    p_a_imp = sp_acc.add_parser("import", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Encrypt and import Kaggle credentials (local ~/.kaggle or stdin)")
++    p_a_imp.add_argument("-f", "--file", dest="file_path", required=False, help="Path to credentials.json, access_token, or kaggle.json (defaults to auto-detect ~/.kaggle)")
++    p_a_imp.add_argument("--token-stdin", dest="token_stdin", action="store_true", help="Read KGAT_ or KGRT_ token from stdin")
++    p_a_imp.add_argument("--label", dest="label", required=False, help="Account label")
++    p_a_imp.add_argument("--tier", dest="tier", choices=["basic", "verified", "competition"], default="verified", help="Account tier (default: verified)")
++    p_a_imp.add_argument("--username", dest="kaggle_username", required=False, help="Kaggle username (auto-introspected for KGAT_/OAuth)")
++    p_a_imp.add_argument("--email", dest="email", required=False, help="Optional email label")
++    p_a_imp.add_argument("--max-cpu", dest="max_cpu_slots", type=int, default=4, help="Max concurrent CPU slots")
++    p_a_imp.add_argument("--max-gpu", dest="max_gpu_slots", type=int, default=1, help="Max concurrent GPU slots")
++    p_a_imp.add_argument("--max-tpu", dest="max_tpu_slots", type=int, default=1, help="Max concurrent TPU slots")
++    p_a_imp.add_argument("--gpu-floor", dest="gpu_reserve_floor_hours", type=float, default=2.0, help="GPU weekly reserve floor (hours)")
++    p_a_imp.add_argument("--tpu-floor", dest="tpu_reserve_floor_hours", type=float, default=1.0, help="TPU weekly reserve floor (hours)")
++    p_a_imp.add_argument("--priority", dest="priority", type=int, default=100, help="Scheduling priority (lower is preferred)")
++    p_a_imp.set_defaults(func=pool_client.pool_accounts_import_cli, _skip_kaggle_auth=True)
++
++    p_a_oauth = sp_acc.add_parser("oauth-login", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Authorize a Kaggle account into the pool via OAuth2 PKCE")
++    p_a_oauth.add_argument("--label", dest="label", required=False, help="Account label")
++    p_a_oauth.add_argument("--tier", dest="tier", choices=["basic", "verified", "competition"], default="verified", help="Account tier")
++    p_a_oauth.add_argument("--mode", dest="mode", choices=["oauth_code", "web_callback"], default="oauth_code", help="OAuth flow mode")
++    p_a_oauth.add_argument("--no-browser", dest="no_browser", action="store_true", help="Print URL without opening browser")
++    p_a_oauth.set_defaults(func=pool_client.pool_accounts_oauth_login_cli, _skip_kaggle_auth=True)
++
++    p_a_cd = sp_acc.add_parser("clear-cooldown", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Clear CPU/GPU/TPU cooldowns for an account")
++    p_a_cd.add_argument("account_id", help="Account ID")
++    p_a_cd.set_defaults(func=pool_client.pool_accounts_clear_cooldown_cli, _skip_kaggle_auth=True)
++
++    # pool adopt (Admin)
++    p_adopt = subparsers_pool.add_parser("adopt", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Adopt an orphaned instance under an owner agent")
++    p_adopt.add_argument("instance_id", help="Orphaned instance_id")
++    p_adopt.add_argument("--owner-agent", dest="owner_agent", required=True, help="Target owner agent name")
++    p_adopt.add_argument("-t", "--title", dest="task_title", required=False, help="Optional task title")
++    p_adopt.add_argument("--progress", dest="task_progress", required=False, help="Optional progress note")
++    p_adopt.set_defaults(func=pool_client.pool_adopt_cli, _skip_kaggle_auth=True)
++
++    # pool force-terminate (Admin)
++    p_ft = subparsers_pool.add_parser("force-terminate", formatter_class=argparse.RawTextHelpFormatter, parents=[shared_base], help="[Admin] Force-terminate an orphaned or stuck instance")
++    p_ft.add_argument("instance_id", help="Instance ID")
++    p_ft.add_argument("--reason", dest="reason", required=False, help="Termination reason")
++    p_ft.set_defaults(func=pool_client.pool_force_terminate_cli, _skip_kaggle_auth=True)
++
++
+ # ------------------------------------------------------------------
+ # Shared helpers for discussion topics across entity types
+ # ------------------------------------------------------------------
+@@ -2646,6 +2893,8 @@ class Help(object):
+         "auth",
+         "quota",
+         "search",
++        "pool",
++        "p",
+     ]
+     competitions_choices = [
+         "list",
+@@ -2737,6 +2986,23 @@ class Help(object):
+     entity_solution_choices = ["create", "status"]
+     config_choices = ["view", "set", "unset"]
+     auth_choices = ["login", "print-access-token", "revoke"]
++    pool_choices = [
++        "config",
++        "status",
++        "reconcile",
++        "claim",
++        "exec",
++        "run",
++        "files",
++        "heartbeat",
++        "attach",
++        "release",
++        "batch",
++        "drives",
++        "accounts",
++        "adopt",
++        "force-terminate",
++    ]
+ 
+     kaggle = (
+         "Use one of:\ncompetitions {"
+@@ -2777,6 +3043,7 @@ class Help(object):
+     )
+     kaggle += "\nauth {" + ", ".join(auth_choices) + "}"
+     kaggle += "\nquota"
++    kaggle += "\npool {" + ", ".join(pool_choices) + "}"
+ 
+     examples = """examples:
+   Log in (opens a browser; only needed once):
+@@ -2812,6 +3079,7 @@ options a specific command accepts."""
+     group_auth = "Commands related to authentication"
+     group_quota = "Show the current user's weekly GPU and TPU accelerator quota"
+     group_search = "Search across Kaggle competitions, datasets, notebooks, models, users, and discussions"
++    group_pool = "Multi-account Kaggle compute pool (Interactive Direct, Batch Commit, Rclone Drive Hub)"
+ 
+     # Entity topics commands (shared across entity types)
+     command_entity_topics_show = "Display a topic with all its comments in tree form"
